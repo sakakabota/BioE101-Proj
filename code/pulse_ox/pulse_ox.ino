@@ -1,77 +1,101 @@
-/*
- * PPG Oximeter - Steady BPM & Serial Plotter
- * Logic: Inverted for Dip Detection
- */
+#include <SPI.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 
-#define maxperiod_siz 80 
-#define measures 15      // Increased for more smoothing
-#define samp_siz 6       // Increased to filter out more "fuzz"
-#define rise_threshold 2 
+// OLED Configuration (Product 938)
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1 
+#define i2c_Address 0x3d 
 
-int T = 20;              
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// Hardware Pins
 int sensorPin = A1; 
 int REDLed = 6;
 int IRLed = 7;
+int T = 20;
 
-// Smoothing variables
-float smoothedBPM = 0;
-const float smoothingFactor = 0.05; // Lower = slower, steadier BPM changes
+// Signal Logic (Original Stable Values)
+#define maxperiod_siz 80 
+#define samp_siz 4       
+#define rise_threshold 2 
 
 void setup() {
-   Serial.begin(115200);
-   pinMode(sensorPin, INPUT);
-   pinMode(REDLed, OUTPUT);
-   pinMode(IRLed, OUTPUT);
-   analogReadResolution(10);
+  Serial.begin(115200);
+  pinMode(sensorPin, INPUT);
+  pinMode(REDLed, OUTPUT);
+  pinMode(IRLed, OUTPUT);
+  analogReadResolution(10);
+
+  // Initialize OLED
+  if(!display.begin(SSD1306_SWITCHCAPVCC, i2c_Address)) {
+    for(;;); 
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.display();
 }
 
-void loop () {
+void loop() {
   static float readsIR[samp_siz], sumIR, lastIR, reader, start;
   static float readsRED[samp_siz], sumRED, lastRED;
-  static int period = 0, samples = 0, samplesCounter = 0;
   static float readsIRMM[maxperiod_siz], readsREDMM[maxperiod_siz];
-  static int ptrMM = 0;
-  static float measuresR[measures];
-  static int measuresPeriods[measures];
-  static int m = 0;
-  static int ptr = 0;
+  static int ptrMM = 0, ptr = 0;
   static float beforeIR;
-  static bool falling = false; // Changed to falling for dip detection
+  static bool falling = false;
   static int fall_count = 0;
   static long int last_beat = 0;
-  static int SpO2 = 0, avBPM = 0;
+  
+  static bool isSampling = false;
+  static bool isFrozen = false; 
+  static long samplingStartTime = 0;
+  static long finalBPM = 0;
+  static float finalSpO2 = 0;
+  static long totalBPM = 0;
+  static float totalSpO2 = 0;
+  static int validBeatCount = 0;
 
-  // 1. MEASURE IR
-  digitalWrite(REDLed, LOW);
-  digitalWrite(IRLed, HIGH);
-  int n = 0;
-  start = millis();
-  reader = 0.;
+  // 1. SERIAL COMMAND INPUT
+  if (Serial.available() > 0) {
+    char cmd = Serial.read();
+    if (cmd == 's' && !isSampling) {
+      isSampling = true;
+      isFrozen = false;
+      samplingStartTime = millis();
+      totalBPM = 0; totalSpO2 = 0; validBeatCount = 0;
+    }
+    if (cmd == 'r') { 
+      isFrozen = false; 
+      isSampling = false; 
+    }
+  }
+
+  // 2. SENSOR READING (Fixed Timing)
+  digitalWrite(REDLed, LOW); digitalWrite(IRLed, HIGH);
+  int n = 0; start = millis(); reader = 0.;
   do { reader += analogRead(sensorPin); n++; } while (millis() < start + T);  
   reader /= n;
   sumIR -= readsIR[ptr]; sumIR += reader; readsIR[ptr] = reader;
   lastIR = sumIR / samp_siz;
 
-  // 2. MEASURE RED
-  digitalWrite(REDLed, HIGH);
-  digitalWrite(IRLed, LOW);
-  n = 0;
-  start = millis();
-  reader = 0.;
+  digitalWrite(REDLed, HIGH); digitalWrite(IRLed, LOW);
+  n = 0; start = millis(); reader = 0.;
   do { reader += analogRead(sensorPin); n++; } while (millis() < start + T);  
   reader /= n;
   sumRED -= readsRED[ptr]; sumRED += reader; readsRED[ptr] = reader;
   lastRED = sumRED / samp_siz;
 
-  // 3. DIP DETECTION (Inverted Logic)
+  // 3. BEAT DETECTION
   bool beatDetected = false;
-  if (lastIR < beforeIR) { // Looking for the drop
+  if (lastIR < beforeIR) {
     fall_count++;
     if (!falling && fall_count > rise_threshold) {
       falling = true;
       beatDetected = true; 
       
-      // Calculate Math
       float IRmax = 0, IRmin = 1023, REDmax = 0, REDmin = 1023;
       for(int i = 0; i < maxperiod_siz; i++) {
         if(readsIRMM[i] > IRmax) IRmax = readsIRMM[i];
@@ -80,58 +104,71 @@ void loop () {
         if(readsREDMM[i] > 0 && readsREDMM[i] < REDmin) REDmin = readsREDMM[i];
       }
       
-      double R = ((REDmax - REDmin) / REDmin) / ((IRmax - IRmin) / IRmin);
-      measuresR[m] = R;
-      measuresPeriods[m] = millis() - last_beat;
-      last_beat = millis();
-
-      int totalP = 0, c = 0;
-      for(int i = 1; i < measures; i++) {
-        // Filter out "garbage" beats that are too fast or too slow
-        if (measuresPeriods[i] > 400 && measuresPeriods[i] < 1500) { 
-          c++;
-          totalP += measuresPeriods[i];
+      long timeSinceStart = millis() - samplingStartTime;
+      if (isSampling && timeSinceStart > 10000 && timeSinceStart < 25000) { 
+        long delta = millis() - last_beat;
+        if (delta > 450 && delta < 1300) { 
+          double R = ((REDmax - REDmin) / REDmin) / ((IRmax - IRmin) / IRmin);
+          totalBPM += (60000 / delta);
+          totalSpO2 += (-15 * R + 112);
+          validBeatCount++;
         }
       }
-      
-      if (c > 5) {
-        int rawBPM = 60000 / (totalP / c);
-        // SMOOTHING FILTER: 
-        // NewValue = (OldValue * 0.95) + (NewSample * 0.05)
-        if (smoothedBPM == 0) smoothedBPM = rawBPM; // Initialize
-        smoothedBPM = (smoothedBPM * (1.0 - smoothingFactor)) + (rawBPM * smoothingFactor);
-        avBPM = (int)smoothedBPM;
-        SpO2 = -19 * R + 99;
-      }
-      m = (m + 1) % measures;
+      last_beat = millis();
     }
-  } else {
-    falling = false;
-    fall_count = 0;
+  } else { falling = false; fall_count = 0; }
+
+  // 4. FIXED SERIAL PLOTTER OUTPUT
+  float zoomedWave = (lastIR - 635) * 20 + 600; // Original fixed zoom
+  Serial.print(500); Serial.print(",");
+  Serial.print(700); Serial.print(",");
+  Serial.print(zoomedWave); Serial.print(",");
+  Serial.println(beatDetected ? 680 : 520);
+
+  // 5. TEST TIMER LOGIC
+  if (isSampling && (millis() - samplingStartTime > 25000)) {
+    isSampling = false;
+    isFrozen = true;
+    finalBPM = (validBeatCount > 4) ? (totalBPM / validBeatCount) : 0;
+    finalSpO2 = (validBeatCount > 4) ? (totalSpO2 / validBeatCount) : 0;
   }
-  
-  readsIRMM[ptrMM] = lastIR;
-  readsREDMM[ptrMM] = lastRED;
+
+  // 6. OLED DISPLAY (DYNAMC LABELS + THICK BAR)
+  if (!isFrozen) {
+    display.clearDisplay();
+    if (!isSampling) {
+      display.setTextSize(2); display.setCursor(0, 5); display.println("READY");
+      display.setTextSize(1); display.setCursor(0, 30); display.println("Place finger & type 's'");
+      display.drawRect(0, 50, 128, 12, SSD1306_WHITE); // Empty Tray
+    } else {
+      long elapsed = (millis() - samplingStartTime);
+      display.setTextSize(2); display.setCursor(0, 5);
+      
+      if(elapsed < 10000) display.println("WAITING..");
+      else display.println("SAMPLING..");
+      
+      if (beatDetected) display.fillCircle(115, 12, 6, SSD1306_WHITE);
+      
+      int barWidth = map(elapsed, 0, 25000, 0, 128);
+      display.fillRect(0, 48, barWidth, 14, SSD1306_WHITE); // Thick Progress Bar
+    }
+    display.display();
+  } else {
+    // FROZEN RESULT SCREEN
+    display.clearDisplay();
+    display.setTextSize(2);
+    display.setCursor(0, 0);
+    display.print("BPM: "); display.println(finalBPM);
+    display.setCursor(0, 25);
+    display.print("O2%: "); display.print((int)finalSpO2);
+    display.setTextSize(1);
+    display.setCursor(0, 55);
+    display.println("Send 'r' to Restart");
+    display.display();
+  }
+
+  // Update Memory Arrays
+  readsIRMM[ptrMM] = lastIR; readsREDMM[ptrMM] = lastRED;
   ptrMM = (ptrMM + 1) % maxperiod_siz;
-  beforeIR = lastIR;
-
-  // --- OUTPUT ---
-  // Plotter Format (Keep this open to see the wave)
-  Serial.print(lastIR); Serial.print(",");
-  Serial.print(beatDetected ? 600 : 450); Serial.print(",");
-  Serial.print(avBPM + 500); // Shift BPM up to see it on plot
-  Serial.print(",");
-  
-  // Numerical Text for Serial Monitor (BPM only shows when steady)
-  if (beatDetected && avBPM > 0) {
-    Serial.print(" | STEADY BPM: ");
-    Serial.print(avBPM);
-    Serial.print(" | SpO2: ");
-    Serial.print(SpO2);
-    Serial.println("%");
-  } else {
-    Serial.println();
-  }
-
-  ptr = (ptr + 1) % samp_siz;
+  beforeIR = lastIR; ptr = (ptr + 1) % samp_siz;
 }

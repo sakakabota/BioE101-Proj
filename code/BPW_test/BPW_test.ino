@@ -8,7 +8,7 @@ const int irPin = 7;
 const int sensorPin = A1;
 
 // CHANGE THIS TO SWITCH LIGHTS:
-bool useIR = false; 
+bool useIR = true; 
 
 void setup() {
   Serial.begin(115200);
